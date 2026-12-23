@@ -8,7 +8,8 @@ version = "1.1.12"
 description = "通达信数据高性能读取接口 (Rust + Python)"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 authors = [{ name = "mitdx contributors" }]
 classifiers = [
     "Development Status :: 3 - Alpha",
