@@ -3,9 +3,9 @@ use pyo3::prelude::*;
 use crate::protocol::{get_datetime, get_volume};
 
 use super::{
-    decode_gbk, parse_f32_le, parse_u16_le, parse_u32_le, quotes_packet_len, TdxClient,
-    CMD_ID_BLOCK_DATA, CMD_ID_BLOCK_META, CMD_ID_F10_CATEGORY, CMD_ID_F10_CONTENT, CMD_ID_FINANCE,
-    CMD_ID_QUOTES, CMD_ID_SECURITY_COUNT, CMD_ID_SECURITY_LIST, CMD_ID_XDXR,
+    decode_gbk, parse_f32_le, parse_u16_le, parse_u32_le, quote_price_divisor, quotes_packet_len,
+    TdxClient, CMD_ID_BLOCK_DATA, CMD_ID_BLOCK_META, CMD_ID_F10_CATEGORY, CMD_ID_F10_CONTENT,
+    CMD_ID_FINANCE, CMD_ID_QUOTES, CMD_ID_SECURITY_COUNT, CMD_ID_SECURITY_LIST, CMD_ID_XDXR,
 };
 
 #[pymethods]
@@ -264,7 +264,9 @@ impl TdxClient {
             let (_rb3, pd) = read_price!('record, &data, pos);
             pos = pd;
 
-            let cal = |base: i64, diff: i64| -> f64 { base.wrapping_add(diff) as f64 / 100.0 };
+            let price_divisor = quote_price_divisor(market, code_str);
+            let cal =
+                |base: i64, diff: i64| -> f64 { base.wrapping_add(diff) as f64 / price_divisor };
 
             let dict = pyo3::types::PyDict::new(py);
             dict.set_item("market", market)?;
@@ -393,6 +395,16 @@ impl TdxClient {
         start: u32,
         length: u32,
     ) -> PyResult<String> {
+        // Live TDX servers cap a single 0x02d0 response at 30,720 bytes (0x7800).
+        // Fetch in 20,000-byte chunks and decode GBK once after assembly so
+        // multi-byte characters spanning a chunk boundary are never split.
+        const F10_CHUNK_SIZE: u32 = 20_000;
+        const MAX_F10_ROUNDS: usize = 256;
+
+        if length == 0 {
+            return Ok(String::new());
+        }
+
         let code_buf = Self::code_bytes(code);
 
         // filename: 80 bytes zero-padded
@@ -401,36 +413,53 @@ impl TdxClient {
         let flen = std::cmp::min(80, fb.len());
         fname_buf[..flen].copy_from_slice(&fb[..flen]);
 
-        // Packet: 0c 07 10 9c 00 01 68 00 68 00 d0 02 <H6sH80sIII>
-        let mut req: Vec<u8> = vec![0x0c, 0x07, 0x10, 0x9c, 0x00, 0x01, 0x68, 0x00, 0x68, 0x00];
-        req.extend_from_slice(&CMD_ID_F10_CONTENT.to_le_bytes());
-        req.extend_from_slice(&(market as u16).to_le_bytes());
-        req.extend_from_slice(&code_buf);
-        req.extend_from_slice(&0u16.to_le_bytes()); // padding
-        req.extend_from_slice(&fname_buf);
-        req.extend_from_slice(&start.to_le_bytes());
-        req.extend_from_slice(&length.to_le_bytes());
-        req.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        let mut raw_bytes = Vec::with_capacity(std::cmp::min(length as usize, 64 * 1024));
+        let mut offset = start;
+        let mut remaining = length;
 
-        let data = self.send_and_recv(py, &req)?;
+        for _ in 0..MAX_F10_ROUNDS {
+            if remaining == 0 {
+                break;
+            }
+            let req_len = std::cmp::min(remaining, F10_CHUNK_SIZE);
 
-        if data.len() < 12 {
-            return Ok(String::new());
+            // Packet: 0c 07 10 9c 00 01 68 00 68 00 d0 02 <H6sH80sIII>
+            let mut req: Vec<u8> =
+                vec![0x0c, 0x07, 0x10, 0x9c, 0x00, 0x01, 0x68, 0x00, 0x68, 0x00];
+            req.extend_from_slice(&CMD_ID_F10_CONTENT.to_le_bytes());
+            req.extend_from_slice(&(market as u16).to_le_bytes());
+            req.extend_from_slice(&code_buf);
+            req.extend_from_slice(&0u16.to_le_bytes()); // padding
+            req.extend_from_slice(&fname_buf);
+            req.extend_from_slice(&offset.to_le_bytes());
+            req.extend_from_slice(&req_len.to_le_bytes());
+            req.extend_from_slice(&0u32.to_le_bytes()); // reserved
+
+            let data = self.send_and_recv(py, &req)?;
+
+            if data.len() < 12 {
+                break;
+            }
+
+            // skip 10 bytes, then read content_length u16
+            let content_length = parse_u16_le(&data, 10, "F10 content header")? as usize;
+            let pos = 12;
+            let take = std::cmp::min(content_length, data.len() - pos);
+            if take == 0 {
+                break;
+            }
+
+            raw_bytes.extend_from_slice(&data[pos..pos + take]);
+            let taken = take as u32;
+            offset = offset.saturating_add(taken);
+            remaining = remaining.saturating_sub(taken);
+
+            if taken < req_len {
+                break;
+            }
         }
 
-        // skip 10 bytes, then read content_length u16
-        // Note: TDX protocol limits F10 content to 64KB per request (u16 wire field).
-        let content_length = parse_u16_le(&data, 10, "F10 content header")? as usize;
-        let pos = 12;
-
-        if pos + content_length > data.len() {
-            // return what we can
-            let content = &data[pos..];
-            return Ok(decode_gbk(content));
-        }
-
-        let content = &data[pos..pos + content_length];
-        Ok(decode_gbk(content))
+        Ok(decode_gbk(&raw_bytes))
     }
 
     // ===============================================================
@@ -515,12 +544,18 @@ impl TdxClient {
         for (idx, name) in fields.iter().enumerate() {
             let off = 16 + idx * 4;
             let val = parse_f32_le(b, off, name)? as f64;
-            // gudongrenshu and meigujingzichan (= baoliu1) are not scaled
-            if *name == "gudongrenshu" || *name == "meigujingzichan" {
-                dict.set_item(*name, val)?;
-            } else {
-                dict.set_item(*name, val * 10000.0)?;
-            }
+            // Unit scaling (intentional fix over legacy pytdx's 10x monetary bug):
+            // - share-count fields (万股 -> 股): * 10000.0
+            //   (note: guojiagu/faqirenfarengu/farengu/zhigonggu are repurposed on live servers)
+            // - unscaled fields (gudongrenshu, meigujingzichan = baoliu1): raw
+            // - monetary fields (千元 -> 元): * 1000.0
+            let scaled = match *name {
+                "gudongrenshu" | "meigujingzichan" => val,
+                "zongguben" | "guojiagu" | "faqirenfarengu" | "farengu" | "bgu" | "hgu"
+                | "zhigonggu" => val * 10000.0,
+                _ => val * 1000.0,
+            };
+            dict.set_item(*name, scaled)?;
         }
         // baoliu2 (offset 132, last of the 30 floats): pytdx returns it raw. (F14)
         dict.set_item("baoliu2", parse_f32_le(b, 132, "baoliu2")? as f64)?;
@@ -612,9 +647,8 @@ impl TdxClient {
             // decimal_point: u8 at offset 20
             let decimal_point = record[20];
 
-            // pre_close_raw: u32 LE at offset 21
-            let pre_close_raw = parse_u32_le(record, 21, "pre_close")?;
-            let pre_close = get_volume(pre_close_raw);
+            // pre_close: IEEE-754 little-endian f32 at offset 21 (not TDX get_volume()).
+            let pre_close = parse_f32_le(record, 21, "pre_close")? as f64;
 
             let dict = pyo3::types::PyDict::new(py);
             dict.set_item("code", code)?;

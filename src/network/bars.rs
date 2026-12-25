@@ -3,8 +3,8 @@ use pyo3::prelude::*;
 use crate::protocol::{get_datetime, get_price, get_price_checked, get_time, get_volume};
 
 use super::{
-    parse_u16_le, parse_u32_le, TdxClient, CMD_ID_BARS, CMD_ID_HISTORY_MINUTE_TIME,
-    CMD_ID_HISTORY_TRANSACTION, CMD_ID_MINUTE_TIME, CMD_ID_TRANSACTION,
+    parse_u16_le, parse_u32_le, quote_price_divisor, tick_price_divisor, TdxClient, CMD_ID_BARS,
+    CMD_ID_HISTORY_MINUTE_TIME, CMD_ID_HISTORY_TRANSACTION, CMD_ID_MINUTE_TIME, CMD_ID_TRANSACTION,
 };
 
 #[pymethods]
@@ -183,13 +183,16 @@ impl TdxClient {
 
         let data = self.send_and_recv(py, &req)?;
 
-        if data.len() < 2 {
+        if data.len() < 4 {
             return Ok(vec![]);
         }
 
         let num = parse_u16_le(&data, 0, "minute count")?;
-        let pos = 4; // skip 2 bytes count + 2 bytes reserved
-        Self::parse_minute_records(py, &data, pos, num)
+        let Some(pos) = Self::skip_minute_quote_header(&data, market, &code_buf) else {
+            return Ok(vec![]);
+        };
+        let price_divisor = quote_price_divisor(market, code);
+        Self::parse_minute_records(py, &data, pos, num, price_divisor)
     }
 
     // ===============================================================
@@ -222,7 +225,8 @@ impl TdxClient {
 
         let num = parse_u16_le(&data, 0, "history minute count")?;
         let pos = 6; // skip 2 bytes count + 4 bytes unknown (pytdx: pos += 6)
-        Self::parse_minute_records(py, &data, pos, num)
+        let price_divisor = quote_price_divisor(market, code);
+        Self::parse_minute_records(py, &data, pos, num, price_divisor)
     }
 
     // ===============================================================
@@ -253,6 +257,7 @@ impl TdxClient {
         }
 
         let num = parse_u16_le(&data, 0, "tick count")?;
+        let price_divisor = tick_price_divisor(market, code);
         let mut pos: usize = 2;
         let mut last_price: i64 = 0;
         let mut results = Vec::with_capacity(num as usize);
@@ -281,7 +286,7 @@ impl TdxClient {
 
             let dict = pyo3::types::PyDict::new(py);
             dict.set_item("time", format!("{:02}:{:02}", hour, minute))?;
-            dict.set_item("price", (last_price as f64) / 100.0)?;
+            dict.set_item("price", (last_price as f64) / price_divisor)?;
             dict.set_item("vol", vol)?;
             dict.set_item("num", num_trades)?;
             dict.set_item("buyorsell", buyorsell)?;
@@ -325,6 +330,7 @@ impl TdxClient {
         }
 
         let num = parse_u16_le(&data, 0, "history tick count")?;
+        let price_divisor = tick_price_divisor(market, code);
         let mut pos = 6; // skip 2 bytes count + 4 bytes unknown
         let mut last_price: i64 = 0;
 
@@ -355,7 +361,7 @@ impl TdxClient {
 
             let dict = pyo3::types::PyDict::new(py);
             dict.set_item("time", format!("{:02}:{:02}", hour, minute))?;
-            dict.set_item("price", (last_price as f64) / 100.0)?;
+            dict.set_item("price", (last_price as f64) / price_divisor)?;
             dict.set_item("vol", vol)?;
             dict.set_item("buyorsell", buyorsell)?;
 
@@ -447,6 +453,46 @@ impl TdxClient {
         Ok(dict)
     }
 
+    /// Skip the variable-length 3-level quote summary header that live TDX
+    /// `0x051d` servers embed immediately after `num(2B) + reserved(2B)`:
+    /// `market(1B) + code(6B) + active1(2B) + 9 varints + amount(4B) + 4 varints
+    /// + 12 varints (3-level bid/ask) + trailing(2B)`.
+    ///
+    /// Returns `Some(4)` for legacy payloads without that header, or `None` if
+    /// an embedded header is truncated.
+    pub(super) fn skip_minute_quote_header(
+        data: &[u8],
+        market: u8,
+        code_buf: &[u8; 6],
+    ) -> Option<usize> {
+        let mut pos = 4;
+        if data.len() < 13 || data[4] != market || &data[5..11] != code_buf {
+            return Some(pos);
+        }
+        pos += 9; // market(1) + code(6) + active1(2)
+        for _ in 0..9 {
+            let (_, next) = get_price_checked(data, pos)?;
+            pos = next;
+        }
+        pos = pos.checked_add(4)?; // amount(4)
+        if pos > data.len() {
+            return None;
+        }
+        for _ in 0..4 {
+            let (_, next) = get_price_checked(data, pos)?;
+            pos = next;
+        }
+        for _ in 0..12 {
+            let (_, next) = get_price_checked(data, pos)?;
+            pos = next;
+        }
+        pos = pos.checked_add(2)?; // trailing(2)
+        if pos > data.len() {
+            return None;
+        }
+        Some(pos)
+    }
+
     /// Parse the minute-record array shared by `get_minute_time_data` and
     /// `get_history_minute_time_data`.
     pub(super) fn parse_minute_records(
@@ -454,6 +500,7 @@ impl TdxClient {
         data: &[u8],
         mut pos: usize,
         num: u16,
+        price_divisor: f64,
     ) -> PyResult<Vec<Py<PyAny>>> {
         let mut last_price: i64 = 0;
         let mut results = Vec::with_capacity(num as usize);
@@ -478,7 +525,7 @@ impl TdxClient {
             last_price = last_price.wrapping_add(price_raw);
 
             let dict = pyo3::types::PyDict::new(py);
-            dict.set_item("price", (last_price as f64) / 100.0)?;
+            dict.set_item("price", (last_price as f64) / price_divisor)?;
             dict.set_item("vol", vol)?;
 
             results.push(dict.into_any().unbind());

@@ -381,3 +381,18 @@ def test_parse_nul_padded_stock_code(tmp_path):
     (tmp_path / 'nulcode.dat').write_bytes(dat)
     df = Affair.parse(downdir=str(tmp_path), filename='nulcode.dat', backend='polars')
     assert df['code'][0] == '60000'
+
+
+def test_parse_empty_dat_with_sentinel_report_size(tmp_path):
+    """BUG-07: header-only 20-byte official archives use report_size=0xFFFFFFFC."""
+    dat = struct.pack(HEADER_FMT, 0, 19881231, 0, 0, 0xFFFFFFFC, 0)
+    assert len(dat) == HEADER_SIZE
+    (tmp_path / 'gpcw19881231.dat').write_bytes(dat)
+
+    df = Affair.parse(downdir=str(tmp_path), filename='gpcw19881231.dat')
+    assert len(df) == 0
+    assert list(df.columns) == ['code', 'report_date']
+
+    df_pl = Affair.parse(downdir=str(tmp_path), filename='gpcw19881231.dat', backend='polars')
+    assert len(df_pl) == 0
+    assert df_pl.columns == ['code', 'report_date']

@@ -148,37 +148,38 @@ fn parse_minute_records_synthetic_truncated_and_wrapping() {
         };
 
         // Cumulative price: 10, 10-5=5, 5+20=25 (scaled /100).
-        let records = TdxClient::parse_minute_records(py, &data, 0, 3).unwrap();
+        let records = TdxClient::parse_minute_records(py, &data, 0, 3, 100.0).unwrap();
         assert_eq!(records.len(), 3);
         let prices: Vec<f64> = records.iter().map(|r| field(r, "price")).collect();
         let vols: Vec<f64> = records.iter().map(|r| field(r, "vol")).collect();
         assert_eq!(prices, vec![0.10, 0.05, 0.25]);
         assert_eq!(vols, vec![30.0, 40.0, 50.0]);
 
-        // `pos` offset is honored (call sites pass 4 / 6).
+        // `pos` offset is honored (call sites pass header end / 6).
         let mut prefixed = vec![0xFF; 4];
         prefixed.extend_from_slice(&data);
-        let records = TdxClient::parse_minute_records(py, &prefixed, 4, 3).unwrap();
+        let records = TdxClient::parse_minute_records(py, &prefixed, 4, 3, 100.0).unwrap();
         assert_eq!(records.len(), 3);
         assert_eq!(field(&records[0], "price"), 0.10);
 
         // num larger than the buffer: stop at end, no zero-filled records.
-        let records = TdxClient::parse_minute_records(py, &data, 0, 5).unwrap();
+        let records = TdxClient::parse_minute_records(py, &data, 0, 5, 100.0).unwrap();
         assert_eq!(records.len(), 3);
 
         // Truncated mid-record (vol missing): drop the partial record.
-        let records = TdxClient::parse_minute_records(py, &data[..5], 0, 2).unwrap();
+        let records = TdxClient::parse_minute_records(py, &data[..5], 0, 2, 100.0).unwrap();
         assert_eq!(records.len(), 1);
 
         // Truncated varint continuation: same drop behavior.
-        let records = TdxClient::parse_minute_records(py, &[0x0A, 0x00, 0x1E, 0x80], 0, 2).unwrap();
+        let records =
+            TdxClient::parse_minute_records(py, &[0x0A, 0x00, 0x1E, 0x80], 0, 2, 100.0).unwrap();
         assert_eq!(records.len(), 1);
 
         // Empty buffer / zero count.
-        assert!(TdxClient::parse_minute_records(py, &[], 0, 3)
+        assert!(TdxClient::parse_minute_records(py, &[], 0, 3, 100.0)
             .unwrap()
             .is_empty());
-        assert!(TdxClient::parse_minute_records(py, &data, 0, 0)
+        assert!(TdxClient::parse_minute_records(py, &data, 0, 0, 100.0)
             .unwrap()
             .is_empty());
 
@@ -186,7 +187,7 @@ fn parse_minute_records_synthetic_truncated_and_wrapping() {
         let mut wrap_data = vec![0xBF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
         wrap_data.extend_from_slice(&[0x00, 0x01]); // reserved=0, vol=1
         wrap_data.extend_from_slice(&[0x01, 0x00, 0x01]); // price=+1, reserved=0, vol=1
-        let records = TdxClient::parse_minute_records(py, &wrap_data, 0, 2).unwrap();
+        let records = TdxClient::parse_minute_records(py, &wrap_data, 0, 2, 100.0).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(field(&records[0], "price"), (i64::MAX as f64) / 100.0);
         assert_eq!(field(&records[1], "price"), (i64::MIN as f64) / 100.0);
@@ -446,5 +447,129 @@ fn get_security_quotes_empty_disconnected_returns_empty() {
     Python::attach(|py| {
         let res = client.get_security_quotes(py, vec![]).unwrap();
         assert!(res.is_empty());
+    });
+}
+
+// ---- BUG-01 / BUG-03 regression tests ----
+
+#[test]
+fn price_divisor_matrix() {
+    // 2 decimals: A-shares, indices, SZ B-shares
+    for (m, c) in [
+        (1, "600519"),
+        (1, "688981"),
+        (1, "000001"),
+        (0, "000001"),
+        (0, "300750"),
+        (0, "399001"),
+        (0, "200011"),
+    ] {
+        assert_eq!(price_decimal_point(m, c), 2, "market={m} code={c}");
+        assert_eq!(quote_price_divisor(m, c), 100.0);
+        assert_eq!(tick_price_divisor(m, c), 100.0);
+    }
+
+    // 3 decimals: ETFs, LOFs, SH B-shares
+    for (m, c) in [
+        (1, "510050"),
+        (1, "501001"),
+        (1, "520001"),
+        (1, "560001"),
+        (1, "588000"),
+        (1, "900901"),
+        (0, "159915"),
+        (0, "160105"),
+        (0, "184801"),
+    ] {
+        assert_eq!(price_decimal_point(m, c), 3, "market={m} code={c}");
+        assert_eq!(quote_price_divisor(m, c), 1_000.0);
+        assert_eq!(tick_price_divisor(m, c), 1_000.0);
+    }
+
+    // 4 decimals: bonds & repos (quotes/minute /10000, ticks /1000)
+    for (m, c) in [
+        (1, "110081"),
+        (1, "113042"),
+        (1, "019003"),
+        (1, "204001"),
+        (0, "123104"),
+        (0, "127030"),
+        (0, "131810"),
+    ] {
+        assert_eq!(price_decimal_point(m, c), 4, "market={m} code={c}");
+        assert_eq!(quote_price_divisor(m, c), 10_000.0);
+        assert_eq!(tick_price_divisor(m, c), 1_000.0);
+    }
+}
+
+#[test]
+fn skip_minute_quote_header_legacy_and_embedded() {
+    let code = *b"600519";
+
+    // Legacy payload without embedded quote summary header stays at offset 4.
+    let legacy = vec![0x01, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x1E];
+    assert_eq!(
+        TdxClient::skip_minute_quote_header(&legacy, 1, &code),
+        Some(4)
+    );
+
+    // Embedded 3-level quote summary header:
+    // num(2) + res(2) + market(1) + code(6) + active1(2)
+    // + 9 varints + amount(4) + 4 varints + 12 varints + trailing(2)
+    let mut embedded = vec![0x01, 0x00, 0x00, 0x00, 1];
+    embedded.extend_from_slice(&code);
+    embedded.extend_from_slice(&[0x00, 0x00]); // active1
+    embedded.extend(std::iter::repeat_n(0x00u8, 9)); // 9 single-byte varints
+    embedded.extend_from_slice(&[0x00; 4]); // amount
+    embedded.extend(std::iter::repeat_n(0x00u8, 4)); // 4 single-byte varints
+    embedded.extend(std::iter::repeat_n(0x00u8, 12)); // 3-level bid/ask
+    embedded.extend_from_slice(&[0x00, 0x00]); // trailing
+    let header_end = embedded.len();
+    embedded.extend_from_slice(&[0x0A, 0x00, 0x1E]); // first minute record
+
+    assert_eq!(
+        TdxClient::skip_minute_quote_header(&embedded, 1, &code),
+        Some(header_end)
+    );
+
+    // Truncated embedded header returns None instead of decoding garbage.
+    let truncated = &embedded[..header_end - 1];
+    assert_eq!(
+        TdxClient::skip_minute_quote_header(truncated, 1, &code),
+        None
+    );
+
+    // Different market byte does not match embedded header.
+    assert_eq!(
+        TdxClient::skip_minute_quote_header(&embedded, 0, &code),
+        Some(4)
+    );
+}
+
+#[test]
+fn parse_minute_records_custom_divisor() {
+    // price_raw = 2826 encoded as varint:
+    // byte0: bit6=0 (+), bit5..0 = 2826 & 0x3f = 10 -> 0x80 | 10 = 0x8a
+    // byte1: 2826 >> 6 = 44 (0x2c)
+    let data = [0x8A, 0x2C, 0x00, 0x05];
+    Python::initialize();
+    Python::attach(|py| {
+        let field = |rec: &Py<PyAny>, key: &str| -> f64 {
+            rec.bind(py)
+                .cast::<pyo3::types::PyDict>()
+                .unwrap()
+                .get_item(key)
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap()
+        };
+
+        let r3 = TdxClient::parse_minute_records(py, &data, 0, 1, 1_000.0).unwrap();
+        assert_eq!(field(&r3[0], "price"), 2.826);
+        assert_eq!(field(&r3[0], "vol"), 5.0);
+
+        let r4 = TdxClient::parse_minute_records(py, &data, 0, 1, 10_000.0).unwrap();
+        assert_eq!(field(&r4[0], "price"), 0.2826);
     });
 }

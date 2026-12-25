@@ -508,3 +508,48 @@ class TestExtReaderCompat:
             ["reader", "daily", "--symbol", "600036", "--market", "std"]
         )
         assert args.market == "std"
+
+
+class TestFundAndBondCoefficients:
+    """BUG-06 regression tests: bond price/volume and SH fund volume coefficients."""
+
+    @pytest.mark.parametrize("symbol, subdir, filename, expected_type", [
+        ("sh110081", "sh", "sh110081.day", "SH_BOND"),
+        ("sh204001", "sh", "sh204001.day", "SH_BOND"),
+        ("sz123104", "sz", "sz123104.day", "SZ_BOND"),
+        ("sz131810", "sz", "sz131810.day", "SZ_BOND"),
+    ])
+    def test_bond_coefficients_and_daily_scaling(
+        self, tmp_path, symbol, subdir, filename, expected_type
+    ):
+        from mitdx.reader import SECURITY_COEFFICIENT, Reader, _get_security_type
+
+        assert _get_security_type(f"/vipdoc/{subdir}/lday/{filename}") == expected_type
+        assert SECURITY_COEFFICIENT[expected_type] == [0.0001, 0.01]
+
+        _write_day_file(tmp_path / "vipdoc" / subdir / "lday", filename, close=1167460, volume=133723)
+        reader = Reader.factory(market="std", tdxdir=str(tmp_path))
+        df = reader.daily(symbol=symbol)
+
+        assert df is not None
+        assert df.iloc[0]["close"] == pytest.approx(116.746)
+        assert df.iloc[0]["volume"] == pytest.approx(1337.23)
+
+    @pytest.mark.parametrize("symbol, filename", [
+        ("510050", "sh510050.day"),
+        ("520001", "sh520001.day"),
+        ("560001", "sh560001.day"),
+    ])
+    def test_sh_fund_coefficients_and_daily_scaling(self, tmp_path, symbol, filename):
+        from mitdx.reader import SECURITY_COEFFICIENT, Reader, _get_security_type
+
+        assert _get_security_type(f"/vipdoc/sh/lday/{filename}") == "SH_FUND"
+        assert SECURITY_COEFFICIENT["SH_FUND"] == [0.001, 0.01]
+
+        _write_day_file(tmp_path / "vipdoc" / "sh" / "lday", filename, close=3134, volume=631027968)
+        reader = Reader.factory(market="std", tdxdir=str(tmp_path))
+        df = reader.daily(symbol=symbol)
+
+        assert df is not None
+        assert df.iloc[0]["close"] == pytest.approx(3.134)
+        assert df.iloc[0]["volume"] == pytest.approx(6310279.68)

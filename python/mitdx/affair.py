@@ -201,6 +201,12 @@ def _validate_dat_header(
     report_date = stock_header[1]
     report_size = stock_header[4]
 
+    # Official early empty archives (e.g. gpcw19881231..19900630) are
+    # header-only 20-byte files with max_count == 0 and sentinel report_size
+    # 0xFFFFFFFC (4294967292).
+    if max_count == 0 and file_size == header_size:
+        return 0, report_date, 0
+
     # report_size is a float-array byte count: a positive multiple of 4
     # that fits in the file.
     if report_size == 0 or report_size % 4 != 0 or report_size > file_size:

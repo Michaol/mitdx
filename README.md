@@ -30,6 +30,21 @@
 
 ## Changelog
 
+### v1.1.14 (2026-12-25)
+
+全接口数据准确性交叉审计修复（BUG-01 ~ BUG-07，详见 [docs/BUGS.md](./docs/BUGS.md)）：
+
+- **`minute_data()` 当日分时（BUG-01）**：跳过现网通达信 `0x051d` 响应中嵌入的变长 3 档盘口摘要头（兼容旧格式与截断保护），修复价格漂移与负成交量。
+- **`stocks()` / `stock_all()`（BUG-02）**：`pre_close` 改按标准 IEEE-754 小端 `f32` 解码（不再使用 `get_volume()`），消除昨收错乱与 `5.87e-39`。
+- **自适应价格除数（BUG-03）**：新增 `price_decimal_point` / `quote_price_divisor` / `tick_price_divisor`，覆盖 `quotes()`、`minute_data()`、`history_minute_data()`、`transactions()`、`history_transactions()`，修复 ETF/LOF/沪市 B 股（3 位小数）与可转债/国债/回购（4 位小数，分笔 `/1000`）价格放大 10×/100× 的问题。
+- **`finance()` 财务摘要（BUG-04）**：金额字段由 `* 10000.0` 修正为 `* 1000.0`（千元 → 元），修正继承自 `pytdx` 的 10× 放大问题；股本字段保留 `* 10000.0`（万股 → 股），并标注 4 个已被现网复用的历史股改槽位（`guojiagu`/`faqirenfarengu`/`farengu`/`zhigonggu`）。
+- **`f10()` 公司资料（BUG-05）**：`get_company_info_content` 改为按 `20,000 B` 分块拉取（上限 `256` 轮），拼接完整原始字节后统一执行一次 GBK 解码，修复超 `30,720 B` 栏目被静默截断及潜在跨块乱码。
+- **`Reader.daily()` 离线日线（BUG-06）**：`SH_BOND`/`SZ_BOND` 调整为 `[0.0001, 0.01]`，`SH_FUND` 调整为 `[0.001, 0.01]`，并补充 `SH_MAP` 中的 `"52"`/`"56"` 前缀。
+- **`Affair.parse()` 财务包解析（BUG-07）**：兼容官方早期 20 字节纯头部空财报包（`max_count == 0` 且 `report_size == 0xFFFFFFFC`，如 `gpcw19881231.zip`），正常返回空表。
+
+<details>
+<summary>历史版本</summary>
+
 ### v1.1.13 (2026-12-25)
 
 通达信实盘连接修复、全面代码审查闭环、仓库瘦身与模块重构：
@@ -48,9 +63,6 @@
   - `TdxClient::send_and_recv()` 异常自动清空 `self.stream`；将 `src/network.rs` 拆分为 `src/network/{mod,bars,market,tests}.rs` 并统一 `parse_u16_le`/`parse_u32_le`/`parse_f32_le`；`get_security_quotes([])` 未连接时直接返回空列表。
   - `src/reader.rs` 移除 `memmap2`（全 crate `unsafe` 归零），改用 `std::fs::read` + `py.detach()` 释放 GIL 离线解析。
   - 移除未使用依赖 `bytemuck` 与 `memmap2`；`Cargo.toml` 声明 `rust-version = "1.88"`；移除 Git 跟踪的旧版 `v1.0.0` `release/` 构建产物（-8.22 MB）；CI 补充 `cargo clippy`、`cargo test --lib`（含 `LD_LIBRARY_PATH`）与 `ruff`。
-
-<details>
-<summary>历史版本</summary>
 
 ### v1.1.12 (2026-11-14)
 

@@ -148,6 +148,49 @@ pub(super) fn quotes_packet_len(stock_len: usize) -> PyResult<u16> {
     Ok(len as u16)
 }
 
+/// Price decimal precision for quotes, intraday minute data, and tick streams.
+/// Verified live against Tencent Finance across 19 SH/SZ instruments:
+/// - 4 decimals (bonds & repos): SH 01/02/10..20; SZ 10..14
+/// - 3 decimals (funds & SH B-shares): SH 50/51/52/56/58/90; SZ 15/16/18
+/// - 2 decimals (A-shares, indices, SZ B-shares): everything else
+pub(super) fn price_decimal_point(market: u8, code: &str) -> u8 {
+    let prefix = code.get(..2).unwrap_or(code);
+    match market {
+        1 => match prefix {
+            "01" | "02" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17" | "18" | "19"
+            | "20" => 4,
+            "50" | "51" | "52" | "56" | "58" | "90" => 3,
+            _ => 2,
+        },
+        0 => match prefix {
+            "10" | "11" | "12" | "13" | "14" => 4,
+            "15" | "16" | "18" => 3,
+            _ => 2,
+        },
+        _ => 2,
+    }
+}
+
+/// Wire divisor for `get_security_quotes`, `get_minute_time_data`, and
+/// `get_history_minute_time_data`.
+pub(super) fn quote_price_divisor(market: u8, code: &str) -> f64 {
+    match price_decimal_point(market, code) {
+        4 => 10_000.0,
+        3 => 1_000.0,
+        _ => 100.0,
+    }
+}
+
+/// Wire divisor for `get_transaction_data` and `get_history_transaction_data`.
+/// Live TDX ticks encode 4-decimal bond/repo prices at 1/1000 instead of 1/10000,
+/// while 3-decimal funds and SH B-shares remain at 1/1000.
+pub(super) fn tick_price_divisor(market: u8, code: &str) -> f64 {
+    match price_decimal_point(market, code) {
+        4 | 3 => 1_000.0,
+        _ => 100.0,
+    }
+}
+
 /// Decode a GBK-encoded byte slice to a String.
 /// Falls back to replacement characters if GBK decoding fails.
 pub(super) fn decode_gbk(bytes: &[u8]) -> String {

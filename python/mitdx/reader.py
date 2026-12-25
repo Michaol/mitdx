@@ -25,13 +25,13 @@ SECURITY_COEFFICIENT: dict[str, list[float]] = {
     "SH_B_STOCK": [0.001, 0.01],
     "SH_STAR_STOCK": [0.01, 0.01],
     "SH_INDEX": [0.01, 1.0],
-    "SH_FUND": [0.001, 1.0],
-    "SH_BOND": [0.001, 1.0],
+    "SH_FUND": [0.001, 0.01],
+    "SH_BOND": [0.0001, 0.01],
     "SZ_A_STOCK": [0.01, 0.01],
     "SZ_B_STOCK": [0.01, 0.01],
     "SZ_INDEX": [0.01, 1.0],
     "SZ_FUND": [0.001, 0.01],
-    "SZ_BOND": [0.001, 0.01],
+    "SZ_BOND": [0.0001, 0.01],
     # BJ (Beijing Stock Exchange) coefficients verified against TDX VIPDOC
     # files (bj920001.day: price in fen, volume in shares; bj899050.day: index
     # volume already in lots, matching SH_INDEX/SZ_INDEX).
@@ -86,7 +86,7 @@ SZ_MAP = {
 SH_MAP = {
     "60": "SH_A_STOCK", "90": "SH_B_STOCK", "68": "SH_STAR_STOCK",
     "00": "SH_INDEX", "88": "SH_INDEX", "99": "SH_INDEX",
-    "50": "SH_FUND", "51": "SH_FUND", "58": "SH_FUND",
+    "50": "SH_FUND", "51": "SH_FUND", "52": "SH_FUND", "56": "SH_FUND", "58": "SH_FUND",
     "01": "SH_BOND", "02": "SH_BOND", "10": "SH_BOND", "11": "SH_BOND", "12": "SH_BOND",
     "13": "SH_BOND", "14": "SH_BOND", "15": "SH_BOND", "16": "SH_BOND", "17": "SH_BOND",
     "18": "SH_BOND", "19": "SH_BOND", "20": "SH_BOND"
