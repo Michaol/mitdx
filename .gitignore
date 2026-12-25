@@ -16,6 +16,7 @@ bin/
 build/
 develop-eggs/
 dist/
+release/
 eggs/
 lib/
 lib64/
