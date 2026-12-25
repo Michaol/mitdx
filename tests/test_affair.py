@@ -6,6 +6,7 @@ import pytest
 
 from mitdx import affair
 from mitdx.affair import Affair
+from mitdx.columns import columns as COLUMNS
 
 @pytest.mark.network
 def test_affair_files():
@@ -279,6 +280,37 @@ def test_parse_empty_dat(tmp_path):
     assert list(df.columns) == ['code', 'report_date']
 
 
+def test_parse_synthetic_dat_polars(tmp_path):
+    """Polars keeps 'code' as column 0; financial headers must not shift left."""
+    dat = build_dat(payload=struct.pack('<2f', 1.5, 2.5))
+    (tmp_path / 'gpcw20240331.dat').write_bytes(dat)
+    df = Affair.parse(downdir=str(tmp_path), filename='gpcw20240331.dat', backend='polars')
+    assert df.columns[:4] == ['code', 'report_date', '基本每股收益', '扣除非经常性损益每股收益']
+    assert df['code'][0] == '600000'
+    assert df['report_date'][0] == 20240331
+    assert df['基本每股收益'][0] == pytest.approx(1.5)
+    assert df['扣除非经常性损益每股收益'][0] == pytest.approx(2.5)
+
+
+def test_to_df_polars_keeps_code_column():
+    rows = [('600036', 20240331, 1.23, 4.56)]
+    df = Affair._to_df(rows, backend='polars')
+    assert df.columns == ['code', 'report_date', '基本每股收益', '扣除非经常性损益每股收益']
+    row = df.to_dicts()[0]
+    assert row['code'] == '600036'
+    assert row['report_date'] == 20240331
+    assert row['基本每股收益'] == pytest.approx(1.23)
+    assert row['扣除非经常性损益每股收益'] == pytest.approx(4.56)
+
+
+def test_parse_empty_dat_polars(tmp_path):
+    dat = build_dat(items=[], payload=b'')  # max_count=0
+    (tmp_path / 'empty.dat').write_bytes(dat)
+    df = Affair.parse(downdir=str(tmp_path), filename='empty.dat', backend='polars')
+    assert len(df) == 0
+    assert df.columns == ['code', 'report_date']
+
+
 def test_parse_aggregate_cell_cap(tmp_path, monkeypatch):
     """Final-review fix: max_count * fields is bounded in aggregate.
 
@@ -294,3 +326,58 @@ def test_parse_aggregate_cell_cap(tmp_path, monkeypatch):
     (tmp_path / 'big.dat').write_bytes(dat)
     with pytest.raises(ValueError, match='cell safety cap'):
         Affair.parse(downdir=str(tmp_path), filename='big.dat')
+
+
+# --- full-width Polars deduplication, safe zip extraction, NUL-padded code ---
+
+def test_parse_full_width_polars_deduplicates_columns(tmp_path):
+    """Full 581-column financial layout must not trigger Polars DuplicateError."""
+    assert len(COLUMNS) == 581
+    assert COLUMNS[0] == 'report_date'
+    n_floats = len(COLUMNS) - 1
+    values = [float(i) for i in range(n_floats)]
+    payload = struct.pack(f'<{n_floats}f', *values)
+    dat = build_dat(report_size=n_floats * 4, payload=payload)
+    (tmp_path / 'full.dat').write_bytes(dat)
+
+    df = Affair.parse(downdir=str(tmp_path), filename='full.dat', backend='polars')
+    assert len(df.columns) == 1 + len(COLUMNS)
+    assert len(df.columns) == len(set(df.columns))
+    assert df['code'][0] == '600000'
+    assert df['report_date'][0] == 20240331
+
+    fin_exp_indices = [i for i, name in enumerate(COLUMNS) if name == '财务费用']
+    assert len(fin_exp_indices) == 2
+    assert df['财务费用'][0] == pytest.approx(values[fin_exp_indices[0] - 1])
+    assert df['财务费用_2'][0] == pytest.approx(values[fin_exp_indices[1] - 1])
+
+
+def test_parse_zip_rejects_oversized_member(tmp_path, monkeypatch):
+    """Zip bomb guard rejects .dat members exceeding _MAX_DOWNLOAD_BYTES."""
+    monkeypatch.setattr(affair, '_MAX_DOWNLOAD_BYTES', 16)
+    dat = build_dat(payload=struct.pack('<2f', 1.5, 2.5))
+    assert len(dat) > 16
+    with zipfile.ZipFile(tmp_path / 'bomb.zip', 'w') as zf:
+        zf.writestr('gpcw20240331.dat', dat)
+    with pytest.raises(ValueError, match='safety cap'):
+        Affair.parse(downdir=str(tmp_path), filename='bomb.zip')
+
+
+def test_parse_zip_rejects_path_traversal(tmp_path):
+    """Safe zip extraction rejects traversal member names like '../evil.dat'."""
+    dat = build_dat(payload=struct.pack('<2f', 1.5, 2.5))
+    with zipfile.ZipFile(tmp_path / 'traversal.zip', 'w') as zf:
+        zf.writestr('../evil.dat', dat)
+    with pytest.raises(ValueError, match='Unsafe zip member name'):
+        Affair.parse(downdir=str(tmp_path), filename='traversal.zip')
+
+
+def test_parse_nul_padded_stock_code(tmp_path):
+    """NUL-padded 6-byte stock codes decode cleanly without trailing NULs."""
+    dat = build_dat(
+        items=[(b'60000\x00', HEADER_SIZE + ITEM_SIZE)],
+        payload=struct.pack('<2f', 1.5, 2.5),
+    )
+    (tmp_path / 'nulcode.dat').write_bytes(dat)
+    df = Affair.parse(downdir=str(tmp_path), filename='nulcode.dat', backend='polars')
+    assert df['code'][0] == '60000'

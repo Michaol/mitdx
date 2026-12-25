@@ -405,6 +405,51 @@ class TestSecurityTypeBJ:
         assert df.iloc[0]["close"] == pytest.approx(10.5)
         assert df.iloc[0]["volume"] == pytest.approx(500.0)
 
+    @pytest.mark.parametrize("symbol, expected", [
+        ("920001", "bj"),
+        ("899050", "bj"),
+        ("bj430047", "bj"),
+        ("BJ920001", "bj"),
+        ("Bj830001", "bj"),
+        ("900901", "sh"),
+        ("999999", "sh"),
+    ])
+    def test_get_market_bj_extensions(self, symbol, expected):
+        from mitdx.reader import _get_market
+
+        assert _get_market(symbol) == expected
+
+    @pytest.mark.parametrize("symbol, filename", [
+        ("920001", "bj920001.day"),
+        ("bj920001", "bj920001.day"),
+        ("BJ430047", "bj430047.day"),
+    ])
+    def test_daily_bj_explicit_prefix_and_92_stock(self, tmp_path, symbol, filename):
+        from mitdx.reader import Reader
+
+        _write_day_file(tmp_path / "vipdoc" / "bj" / "lday", filename)
+
+        reader = Reader.factory(market="std", tdxdir=str(tmp_path))
+        df = reader.daily(symbol=symbol)
+
+        assert df is not None
+        assert df.iloc[0]["close"] == pytest.approx(10.5)
+        assert df.iloc[0]["volume"] == pytest.approx(500.0)
+
+    @pytest.mark.parametrize("symbol", ["899050", "bj899050"])
+    def test_daily_bj_index_classification_and_coefficients(self, tmp_path, symbol):
+        from mitdx.reader import Reader, _get_security_type
+
+        assert _get_security_type("/vipdoc/bj/lday/bj899050.day") == "BJ_INDEX"
+        _write_day_file(tmp_path / "vipdoc" / "bj" / "lday", "bj899050.day")
+
+        reader = Reader.factory(market="std", tdxdir=str(tmp_path))
+        df = reader.daily(symbol=symbol)
+
+        assert df is not None
+        assert df.iloc[0]["close"] == pytest.approx(10.5)
+        assert df.iloc[0]["volume"] == pytest.approx(50000.0)  # BJ_INDEX vol_coeff 1.0
+
     @pytest.mark.parametrize("filename, expected", [
         ("sh000001.day", "SH_INDEX"),
         ("sh600036.day", "SH_A_STOCK"),

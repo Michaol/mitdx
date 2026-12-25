@@ -1,5 +1,4 @@
 import pytest
-import datetime
 from mitdx._core import TdxClient
 from mitdx.consts import HQ_HOSTS
 

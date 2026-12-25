@@ -4,8 +4,9 @@ import os
 import tempfile
 import shutil
 import struct
+import zipfile
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Optional, List, Dict, Tuple, Any, Iterator
 
 from mitdx._core import TdxClient
@@ -19,6 +20,7 @@ from mitdx.utils import to_df
 # stops servers that dribble out tiny chunks indefinitely.
 _MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024  # 512 MiB total per file
 _MAX_DOWNLOAD_ROUNDS = 100_000  # max request/response rounds per file
+_EXTRACT_CHUNK_BYTES = 65536  # 64 KiB streaming chunk for zip extraction
 
 # Aggregate cap on parsed financial cells (stocks x fields). Per-entry offset
 # checks alone are not enough: every index entry may point at the SAME valid
@@ -66,6 +68,81 @@ def _validate_filename(filename: str) -> None:
             f"Unsafe financial filename (must be a plain name without path "
             f"separators, '..' or null bytes): {filename!r}"
         )
+
+def _deduplicate_columns(names: List[str]) -> List[str]:
+    """Preserve first column occurrence and suffix duplicates with _2, _3, ..."""
+    seen: set[str] = set()
+    result: List[str] = []
+    for name in names:
+        if name not in seen:
+            candidate = name
+        else:
+            n = 2
+            while f"{name}_{n}" in seen:
+                n += 1
+            candidate = f"{name}_{n}"
+        seen.add(candidate)
+        result.append(candidate)
+    return result
+
+def _validate_zip_member_name(member_name: str) -> str:
+    """Reject zip member paths with traversal, absolutes, drives, backslashes or NUL."""
+    posix_path = PurePosixPath(member_name)
+    win_path = PureWindowsPath(member_name)
+    safe_name = Path(member_name).name
+    if (
+        not member_name
+        or '\x00' in member_name
+        or ':' in member_name
+        or '\\' in member_name
+        or member_name.startswith('/')
+        or posix_path.is_absolute()
+        or win_path.is_absolute()
+        or '..' in posix_path.parts
+        or '..' in win_path.parts
+        or not safe_name
+        or safe_name in ('.', '..')
+    ):
+        raise ValueError(f"Unsafe zip member name: {member_name!r}")
+    return safe_name
+
+def _extract_dat_from_zip(filepath: Path, tmpdir: Path) -> Path:
+    """Safely extract the first .dat member from a zip archive with size bounds."""
+    with zipfile.ZipFile(filepath, 'r') as zf:
+        dat_member = next(
+            (
+                m for m in zf.infolist()
+                if not m.is_dir() and PurePosixPath(m.filename).suffix.lower() == '.dat'
+            ),
+            None,
+        )
+        if dat_member is None:
+            raise FileNotFoundError(f"No .dat file found in zip archive: {filepath}")
+
+        safe_name = _validate_zip_member_name(dat_member.filename)
+        if dat_member.file_size > _MAX_DOWNLOAD_BYTES:
+            raise ValueError(
+                f"Financial archive {filepath} member {dat_member.filename!r} "
+                f"declares {dat_member.file_size} bytes, exceeding the "
+                f"{_MAX_DOWNLOAD_BYTES}-byte safety cap"
+            )
+
+        tmpdir.mkdir(parents=True, exist_ok=True)
+        dat_path = tmpdir / safe_name
+        total_written = 0
+        with zf.open(dat_member, 'r') as src, open(dat_path, 'wb') as dst:
+            while True:
+                chunk = src.read(_EXTRACT_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > _MAX_DOWNLOAD_BYTES:
+                    raise ValueError(
+                        f"Financial archive {filepath} member {dat_member.filename!r} "
+                        f"exceeded {_MAX_DOWNLOAD_BYTES} decompressed bytes"
+                    )
+                dst.write(chunk)
+    return dat_path
 
 def _fetch_file_content(client: TdxClient, filename: str, filesize: int = 0) -> bytes:
     offset = 0
@@ -212,11 +289,7 @@ class Affair:
         try:
             if filepath.suffix == '.zip':
                 tmpdir = Path(tempfile.mkdtemp(prefix='mitdx_'))
-                shutil.unpack_archive(filepath, extract_dir=tmpdir)
-                dat_file = next((f for f in tmpdir.iterdir() if f.suffix == '.dat'), None)
-                if not dat_file:
-                    raise FileNotFoundError(f"No .dat file found in zip archive: {filepath}")
-                dat_path = dat_file
+                dat_path = _extract_dat_from_zip(filepath, tmpdir)
             elif filepath.suffix == '.dat':
                 dat_path = filepath
             else:
@@ -243,7 +316,7 @@ class Affair:
                             f"bytes, got {len(item_data)})"
                         )
                     stock_item = struct.unpack('<6s1c1L', item_data)
-                    code = stock_item[0].decode('utf-8')
+                    code = stock_item[0].decode('utf-8', errors='replace').rstrip('\x00')
 
                     payload_offset = stock_item[2]
                     if payload_offset + report_size > file_size:
@@ -281,18 +354,19 @@ class Affair:
         df = to_df(data, columns=column, backend=backend)
 
         # Set Chinese headers if applicable
-        col_names: List[str] = list(COLUMNS)
         if backend == 'pandas':
+            col_names: List[str] = list(COLUMNS)
             df.set_index('code', inplace=True)
             for i, v in enumerate(df.columns):
                 if i >= len(col_names):
                     col_names.append(v)
             df.columns = col_names[:len(df.columns)]
         else:
+            col_names = ['code', *COLUMNS]
             current_cols = df.columns
             for i, v in enumerate(current_cols):
                 if i >= len(col_names):
                     col_names.append(v)
-            df.columns = col_names[:len(current_cols)]
+            df.columns = _deduplicate_columns(col_names[:len(current_cols)])
 
         return df

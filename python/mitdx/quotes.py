@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import datetime
 import logging
 from typing import List, Optional, Tuple
+import warnings
 from mitdx._core import TdxClient, ping_servers
 from mitdx.utils import to_df
 from mitdx.consts import (
@@ -21,6 +23,21 @@ logger = logging.getLogger(__name__)
 # Note: market=2 (北交所) exists in mootdx but TDX protocol does not support
 # GetSecurityList/GetSecurityCount for it.
 _VALID_SECURITY_MARKETS = (MARKET_SZ, MARKET_SH)
+
+# Safety cap for block file downloads (real block_*.dat files are ~100 KB–2 MB).
+_MAX_BLOCK_FILE_BYTES = 64 * 1024 * 1024  # 64 MiB
+_MAX_BLOCK_ROUNDS = 4096
+
+
+def _warn_ignored_kwargs(method_name: str, kwargs: dict) -> None:
+    """Warn when mootdx-compatibility **kwargs receive unsupported arguments."""
+    if kwargs:
+        warnings.warn(
+            f"{method_name}() ignoring unsupported keyword arguments: "
+            f"{', '.join(sorted(kwargs))}",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def _normalize_code(symbol: str) -> str:
@@ -41,24 +58,36 @@ def _normalize_code(symbol: str) -> str:
 
 def _market_code(symbol: str) -> int:
     """Infer TDX market code from symbol string.
-    Shanghai (market=1): starts with 5, 6, 9, or 7
+    Explicit 'sh'/'sz' prefix (with code body) takes precedence over digits.
+    Shanghai (market=1): starts with 5, 6, 9, 7, 110, 113, 132, or 204
     Shenzhen (market=0): everything else (0, 1, 2, 3)
     Accepts prefixed symbols ('sh600036', 'SZ000001').
     """
+    raw = str(symbol).strip().lower()
+    if raw.startswith("sh") and len(raw) > 2:
+        return MARKET_SH
+    if raw.startswith("sz") and len(raw) > 2:
+        return MARKET_SZ
     s = _normalize_code(symbol)
-    if s.startswith(("5", "6", "9", "7")):
+    if s.startswith(("5", "6", "9", "7", "110", "113", "132", "204")):
         return MARKET_SH
     return MARKET_SZ
 
 
 def _index_market_code(symbol: str) -> int:
     """Infer TDX market code for index/指数 symbols.
+    Explicit 'sh'/'sz' prefix (with code body) takes precedence over digits.
     Shanghai indices (market=1): 000xxx (上证指数), 88xxxx, 99xxxx
     Shenzhen indices (market=0): 399xxx (深证指数)
     Accepts prefixed symbols ('sh000001', 'SZ399001').
     """
+    raw = str(symbol).strip().lower()
+    if raw.startswith("sh") and len(raw) > 2:
+        return MARKET_SH
+    if raw.startswith("sz") and len(raw) > 2:
+        return MARKET_SZ
     s = _normalize_code(symbol)
-    if s.startswith("000") or s.startswith(("88", "99")):
+    if s.startswith(("000", "88", "99")):
         return MARKET_SH
     return MARKET_SZ
 
@@ -207,14 +236,19 @@ class Quotes:
     def factory(market='std', **kwargs):
         """Factory method to maintain backward compatibility with mootdx."""
         if market != 'std':
-            raise NotImplementedError("Currently only 'std' market is supported in mitdx Phase 2.")
+            raise NotImplementedError("Currently only 'std' market is supported.")
+        _warn_ignored_kwargs("Quotes.factory", kwargs)
         return Quotes(market=market)
 
-    def connect(self, ip: Optional[str] = None, port: int = 7709):
-        if not ip:
+    def connect(self, ip: Optional[str] = None, port: Optional[int] = None):
+        if self.connected:
+            self.disconnect()
+        if ip is None:
             # simple fallback discovery for now
             ip = HQ_HOSTS[0][1]
-            port = HQ_HOSTS[0][2]
+            port = HQ_HOSTS[0][2] if port is None else port
+        elif port is None:
+            port = 7709
 
         self.connected = self.client.connect(ip, port)
         return self.connected
@@ -244,6 +278,17 @@ class Quotes:
                         continue
 
             raise ConnectionError("Failed to connect to any TDX HQ server. All pings failed.")
+
+    @contextmanager
+    def _rpc_guard(self, desc: str):
+        """Ensure connection and disconnect on RPC failure with traceback logging."""
+        self._ensure_connected()
+        try:
+            yield
+        except Exception:
+            logger.exception("Failed to %s", desc)
+            self.disconnect()
+            raise
 
     # ---------------------------------------------------------------
     #  _fetch_security_batch  —  内部：单市场分页拉取证券列表
@@ -277,14 +322,9 @@ class Quotes:
         Get the total number of securities for a given market.
         market: 0 = Shenzhen (深圳), 1 = Shanghai (上海)
         """
-        self._ensure_connected()
         _validate_market(market)
-        try:
+        with self._rpc_guard(f"fetch security count for market={market}"):
             return self.client.get_security_count(market=market)
-        except Exception:
-            logger.exception("Failed to fetch security count for market=%d", market)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  stocks  —  市场证券列表
@@ -295,17 +335,13 @@ class Quotes:
         Returns DataFrame with columns: code, name, volunit, decimal_point, pre_close.
         market: 0 = Shenzhen (深圳), 1 = Shanghai (上海)
         """
-        self._ensure_connected()
-        # Validate user input before the network try-block so an invalid
-        # market raises ValueError without tearing down the connection.
+        _warn_ignored_kwargs("stocks", kwargs)
+        # Validate user input before connecting so an invalid market raises
+        # ValueError without touching or tearing down the connection.
         _validate_market(market)
-        try:
+        with self._rpc_guard(f"fetch security list for market={market}"):
             all_stocks = self._fetch_security_batch(market)
             return to_df(all_stocks, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch security list for market=%d", market)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  stock_all  —  全市场证券列表 (沪深)
@@ -315,8 +351,8 @@ class Quotes:
         Get the full list of securities from both Shanghai and Shenzhen markets.
         Returns DataFrame with columns: market, code, name, volunit, decimal_point, pre_close.
         """
-        self._ensure_connected()
-        try:
+        _warn_ignored_kwargs("stock_all", kwargs)
+        with self._rpc_guard("fetch all securities"):
             all_stocks: List[dict] = []
             for market in _VALID_SECURITY_MARKETS:
                 batch = self._fetch_security_batch(market)
@@ -324,10 +360,6 @@ class Quotes:
                     item['market'] = market
                 all_stocks.extend(batch)
             return to_df(all_stocks, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch all securities")
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  bars  —  K线数据
@@ -337,16 +369,12 @@ class Quotes:
         Fetch K-line bars.
         Supports standard parameters: frequency (0=5min, ..., 9=day)
         """
-        self._ensure_connected()
+        _warn_ignored_kwargs("bars", kwargs)
         market = _market_code(symbol)
         code = _normalize_code(symbol)
-        try:
+        with self._rpc_guard(f"fetch bars for symbol={symbol}"):
             res = self.client.get_security_bars(category=frequency, market=market, code=code, start=start, count=count)
             return to_df(res, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch bars for symbol=%s", symbol)
-            self.disconnect()  # Force reconnect next time
-            raise
 
     # ---------------------------------------------------------------
     #  minute  —  分钟K线 (bars 别名)
@@ -356,7 +384,8 @@ class Quotes:
         Fetch minute-level K-line data. Alias for bars() with minute-level frequencies.
         frequency: 0=5min, 1=15min, 2=30min, 3=1hour
         """
-        return self.bars(symbol=symbol, frequency=frequency, start=start, count=count, backend=backend, **kwargs)
+        _warn_ignored_kwargs("minute", kwargs)
+        return self.bars(symbol=symbol, frequency=frequency, start=start, count=count, backend=backend)
 
     # ---------------------------------------------------------------
     #  index_bars  —  指数K线 (含涨跌家数)
@@ -367,16 +396,12 @@ class Quotes:
         Returns DataFrame with columns: datetime, open, high, low, close, vol, amount, up_count, down_count.
         Auto-detects index market: 000xxx/88xxxx/99xxxx -> SH, 399xxx -> SZ.
         """
-        self._ensure_connected()
+        _warn_ignored_kwargs("index_bars", kwargs)
         market = _index_market_code(symbol)
         code = _normalize_code(symbol)
-        try:
+        with self._rpc_guard(f"fetch index bars for symbol={symbol}"):
             res = self.client.get_index_bars(category=frequency, market=market, code=code, start=start, count=count)
             return to_df(res, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch index bars for symbol=%s", symbol)
-            self.disconnect()
-            raise
 
     # alias for backward compatibility
     index = index_bars
@@ -388,16 +413,12 @@ class Quotes:
         """
         Fetch XDXR (ex-dividend / ex-rights) information for a stock.
         """
-        self._ensure_connected()
+        _warn_ignored_kwargs("xdxr", kwargs)
         market = _market_code(symbol)
         code = _normalize_code(symbol)
-        try:
+        with self._rpc_guard(f"fetch xdxr for symbol={symbol}"):
             res = self.client.get_xdxr_info(market=market, code=code)
             return to_df(res, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch xdxr for symbol=%s", symbol)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  transactions  —  分笔成交
@@ -406,16 +427,12 @@ class Quotes:
         """
         Fetch tick-level transaction data (分笔成交).
         """
-        self._ensure_connected()
+        _warn_ignored_kwargs("transactions", kwargs)
         market = _market_code(symbol)
         code = _normalize_code(symbol)
-        try:
+        with self._rpc_guard(f"fetch transactions for symbol={symbol}"):
             res = self.client.get_transaction_data(market=market, code=code, start=start, count=count)
             return to_df(res, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch transactions for symbol=%s", symbol)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  quotes  —  实时行情快照 (五档盘口)
@@ -433,6 +450,7 @@ class Quotes:
         in input order. An empty list returns an empty DataFrame without
         contacting the server.
         """
+        _warn_ignored_kwargs("quotes", kwargs)
         # Normalize to list of (market, code) tuples
         stock_list: List[Tuple[int, str]]
         if isinstance(symbols, str):
@@ -449,18 +467,12 @@ class Quotes:
         if not stock_list:
             return to_df([], backend=backend)
 
-        self._ensure_connected()
-
-        try:
+        with self._rpc_guard(f"fetch quotes for symbols={symbols}"):
             res: List[dict] = []
             for i in range(0, len(stock_list), QUOTES_BATCH_SIZE):
                 batch = stock_list[i:i + QUOTES_BATCH_SIZE]
                 res.extend(self.client.get_security_quotes(stock_list=batch))
             return to_df(res, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch quotes for symbols=%s", symbols)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  finance  —  财务数据 (network API)
@@ -470,34 +482,38 @@ class Quotes:
         Fetch financial summary for a stock (流通股本, 总资产, 净利润 etc).
         Returns a single-row DataFrame with 35 financial fields.
         """
-        self._ensure_connected()
+        _warn_ignored_kwargs("finance", kwargs)
         market = _market_code(symbol)
         code = _normalize_code(symbol)
-        try:
+        with self._rpc_guard(f"fetch finance for symbol={symbol}"):
             res = self.client.get_finance_info(market=market, code=code)
+            if not res:
+                return to_df([], backend=backend)
             return to_df([res], backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch finance for symbol=%s", symbol)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  f10  —  F10 公司资料
     # ---------------------------------------------------------------
-    def f10(self, symbol: str = '600036', **kwargs):
+    def f10(self, symbol: str = '600036', categories: Optional[List[str]] = None, **kwargs):
         """
         Fetch F10 company information.
+        categories: optional list of section names to fetch; None fetches all
+        sections, and an empty list fetches no content sections.
         Returns a dict with 'category' (list of sections) and 'content' (full text).
         """
-        self._ensure_connected()
+        _warn_ignored_kwargs("f10", kwargs)
+        if isinstance(categories, str):
+            raise TypeError("categories must be a sequence of section names, not a single str")
         market = _market_code(symbol)
         code = _normalize_code(symbol)
-        try:
-            categories = self.client.get_company_info_category(market=market, code=code)
-            result = {"category": categories, "content": ""}
-            # Fetch all content sections
+        selected = None if categories is None else set(categories)
+        with self._rpc_guard(f"fetch F10 for symbol={symbol}"):
+            all_cats = self.client.get_company_info_category(market=market, code=code)
+            result = {"category": all_cats, "content": ""}
             parts = []
-            for cat in categories:
+            for cat in all_cats:
+                if selected is not None and cat.get("name") not in selected:
+                    continue
                 fname = cat.get("filename", "")
                 start = cat.get("start", 0)
                 length = cat.get("length", 0)
@@ -508,10 +524,6 @@ class Quotes:
                     parts.append(text)
             result["content"] = "\n".join(parts)
             return result
-        except Exception:
-            logger.exception("Failed to fetch F10 for symbol=%s", symbol)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  minute_data  —  当日分时数据
@@ -521,16 +533,12 @@ class Quotes:
         Fetch intraday minute-by-minute price/volume data for today.
         Returns DataFrame with columns: price, vol.
         """
-        self._ensure_connected()
+        _warn_ignored_kwargs("minute_data", kwargs)
         market = _market_code(symbol)
         code = _normalize_code(symbol)
-        try:
+        with self._rpc_guard(f"fetch minute data for symbol={symbol}"):
             res = self.client.get_minute_time_data(market=market, code=code)
             return to_df(res, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch minute data for symbol=%s", symbol)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  history_minute_data  —  历史分时数据
@@ -541,16 +549,12 @@ class Quotes:
         date: YYYYMMDD format integer, e.g. 20260520
         Returns DataFrame with columns: price, vol.
         """
-        self._ensure_connected()
+        _warn_ignored_kwargs("history_minute_data", kwargs)
         market = _market_code(symbol)
         code = _normalize_code(symbol)
-        try:
+        with self._rpc_guard(f"fetch history minute data for symbol={symbol} date={date}"):
             res = self.client.get_history_minute_time_data(market=market, code=code, date=date)
             return to_df(res, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch history minute data for symbol=%s date=%d", symbol, date)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  history_transactions  —  历史分笔成交
@@ -561,18 +565,14 @@ class Quotes:
         date: YYYYMMDD format integer, e.g. 20260520
         Returns DataFrame with columns: time, price, vol, buyorsell.
         """
-        self._ensure_connected()
+        _warn_ignored_kwargs("history_transactions", kwargs)
         market = _market_code(symbol)
         code = _normalize_code(symbol)
-        try:
+        with self._rpc_guard(f"fetch history transactions for symbol={symbol} date={date}"):
             res = self.client.get_history_transaction_data(
                 market=market, code=code, start=start, count=count, date=date
             )
             return to_df(res, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch history transactions for symbol=%s date=%d", symbol, date)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  block_meta  —  板块元数据
@@ -584,13 +584,8 @@ class Quotes:
                     'block_fg.dat' (风格), 'block_hy.dat' (行业), 'block.dat' (通用)
         Returns dict with keys: size, hash_value.
         """
-        self._ensure_connected()
-        try:
+        with self._rpc_guard(f"fetch block meta for {block_file}"):
             return self.client.get_block_info_meta(block_file=block_file)
-        except Exception:
-            logger.exception("Failed to fetch block meta for %s", block_file)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  block_info  —  板块详情 (成分股列表)
@@ -601,30 +596,54 @@ class Quotes:
         Downloads the block file from TDX server in chunks and parses it.
         Returns DataFrame with columns: blockname, block_type, code_index, code.
         """
-        self._ensure_connected()
-        try:
+        _warn_ignored_kwargs("block_info", kwargs)
+        with self._rpc_guard(f"fetch block info for {block_file}"):
             meta = self.client.get_block_info_meta(block_file=block_file)
             if not meta:
                 return to_df([], backend=backend)
 
             file_size = meta['size']
+            if file_size <= 0:
+                return to_df([], backend=backend)
+            if file_size > _MAX_BLOCK_FILE_BYTES:
+                raise OSError(
+                    f"Block file {block_file!r} size {file_size} exceeds safety cap "
+                    f"({_MAX_BLOCK_FILE_BYTES} bytes)"
+                )
+
             one_chunk = 0x7530  # 30000 bytes
             file_content = bytearray()
+            offset = 0
+            chunk_idx = 0
 
-            chunks = (file_size + one_chunk - 1) // one_chunk
-            for i in range(chunks):
-                offset = i * one_chunk
-                logger.info("Downloading block %s: chunk %d/%d", block_file, i + 1, chunks)
-                chunk = self.client.get_block_info(block_file=block_file, start=offset, size=file_size)
+            while offset < file_size:
+                if chunk_idx >= _MAX_BLOCK_ROUNDS:
+                    raise OSError(
+                        f"Block file {block_file!r} exceeded maximum download rounds "
+                        f"({_MAX_BLOCK_ROUNDS})"
+                    )
+                chunk_idx += 1
+                req_size = min(one_chunk, file_size - offset)
+                logger.info(
+                    "Downloading block %s: chunk %d (offset=%d/%d)",
+                    block_file, chunk_idx, offset, file_size,
+                )
+                chunk = self.client.get_block_info(
+                    block_file=block_file, start=offset, size=req_size
+                )
+                if not chunk:
+                    break
+                if len(file_content) + len(chunk) > _MAX_BLOCK_FILE_BYTES:
+                    raise OSError(
+                        f"Block file {block_file!r} download exceeded safety cap "
+                        f"({_MAX_BLOCK_FILE_BYTES} bytes)"
+                    )
                 file_content.extend(chunk)
+                offset += len(chunk)
 
             # Parse block file (same format as pytdx BlockReader)
             records = _parse_block_data(file_content)
             return to_df(records, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch block info for %s", block_file)
-            self.disconnect()
-            raise
 
     # ---------------------------------------------------------------
     #  k  —  按日期范围查询K线
@@ -649,25 +668,21 @@ class Quotes:
         Returns DataFrame with the same columns as bars(), sorted by
         datetime ascending and filtered to [begin, end].
         """
+        _warn_ignored_kwargs("k", kwargs)
         # Validate user-supplied dates BEFORE connecting / entering the
         # network try-block, so a bad date raises without disconnecting.
         begin_dt = _parse_date(begin)
         end_dt = _parse_date(end)
 
-        self._ensure_connected()
         market = _market_code(symbol)
         code = _normalize_code(symbol)
 
-        try:
+        with self._rpc_guard(f"fetch k data for symbol={symbol}"):
             bars = _fetch_k_batches(self.client, frequency, market, code, begin_dt)
             bars = _filter_bars_by_date(bars, begin_dt, end_dt)
             # Batches were accumulated newest-first; restore chronological order.
             bars.sort(key=lambda b: b.get("datetime", ""))
             return to_df(bars, backend=backend)
-        except Exception:
-            logger.exception("Failed to fetch k data for symbol=%s", symbol)
-            self.disconnect()
-            raise
 
     def __enter__(self):
         self._ensure_connected()

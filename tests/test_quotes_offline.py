@@ -157,9 +157,20 @@ class TestMarketCode:
         ("200001", MARKET_SZ),
         ("sh600036", MARKET_SH),
         ("SH600036", MARKET_SH),
+        ("sh000001", MARKET_SH),
+        ("SH000001", MARKET_SH),
         ("SZ000001", MARKET_SZ),
+        ("sz600036", MARKET_SZ),
+        ("SZ600036", MARKET_SZ),
         ("sz399001", MARKET_SZ),
         ("sh510050", MARKET_SH),
+        # SH convertible bonds / repos aligned with reader.py
+        ("110001", MARKET_SH),
+        ("113001", MARKET_SH),
+        ("132001", MARKET_SH),
+        ("204001", MARKET_SH),
+        ("120001", MARKET_SZ),
+        ("130001", MARKET_SZ),
         ("", MARKET_SZ),
         ("sh", MARKET_SZ),
     ])
@@ -184,6 +195,8 @@ class TestIndexMarketCode:
         # F17: prefixed symbols must route correctly (used to misroute to SZ)
         ("sh000001", MARKET_SH),
         ("SH000001", MARKET_SH),
+        ("sz000001", MARKET_SZ),
+        ("sh399001", MARKET_SH),
         ("sz399001", MARKET_SZ),
         ("SZ399001", MARKET_SZ),
         ("sh880001", MARKET_SH),
@@ -654,14 +667,42 @@ class TestBlockInfo:
             "size": len(data), "hash_value": 0,
         }
         quotes_obj.client.get_block_info.side_effect = (
-            lambda block_file, start, size: data[start:start + 30000]
+            lambda block_file, start, size: data[start:start + size]
         )
         df = quotes_obj.block_info("block_gn.dat")
         assert len(df) == 2
         assert df["code"].tolist() == ["600036", "000001"]
         assert quotes_obj.client.get_block_info.call_count == 2
         starts = [c.kwargs["start"] for c in quotes_obj.client.get_block_info.call_args_list]
+        sizes = [c.kwargs["size"] for c in quotes_obj.client.get_block_info.call_args_list]
         assert starts == [0, 30000]
+        assert sizes == [30000, 1]
+
+    def test_empty_chunk_terminates_loop(self, quotes_obj):
+        quotes_obj.client.get_block_info_meta.return_value = {
+            "size": 60000, "hash_value": "",
+        }
+        quotes_obj.client.get_block_info.side_effect = [b"\x00" * 100, b""]
+        df = quotes_obj.block_info("block_zs.dat")
+        assert len(df) == 0
+        assert quotes_obj.client.get_block_info.call_count == 2
+
+    def test_oversized_meta_rejected(self, quotes_obj, monkeypatch):
+        monkeypatch.setattr(q, "_MAX_BLOCK_FILE_BYTES", 1024)
+        quotes_obj.client.get_block_info_meta.return_value = {
+            "size": 2048, "hash_value": "",
+        }
+        with pytest.raises(OSError, match="safety cap"):
+            quotes_obj.block_info("block_zs.dat")
+        quotes_obj.client.get_block_info.assert_not_called()
+
+    def test_zero_size_meta_returns_empty_df(self, quotes_obj):
+        quotes_obj.client.get_block_info_meta.return_value = {
+            "size": 0, "hash_value": "",
+        }
+        df = quotes_obj.block_info("block_zs.dat")
+        assert len(df) == 0
+        quotes_obj.client.get_block_info.assert_not_called()
 
     def test_empty_meta_returns_empty_df(self, quotes_obj):
         quotes_obj.client.get_block_info_meta.return_value = {}
@@ -678,3 +719,112 @@ class TestFinanceDocstring:
     def test_documents_35_fields(self):
         assert "35" in q.Quotes.finance.__doc__
         assert "34" not in q.Quotes.finance.__doc__
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: finance empty, block_info caps, connect, f10, kwargs
+# ---------------------------------------------------------------------------
+
+class TestFinanceEmpty:
+    def test_empty_dict_returns_empty_pandas_df(self, quotes_obj):
+        quotes_obj.client.get_finance_info.return_value = {}
+        df = quotes_obj.finance(symbol="600036", backend="pandas")
+        assert df.shape == (0, 0)
+
+    def test_empty_dict_returns_empty_polars_df(self, quotes_obj):
+        import polars as pl
+        quotes_obj.client.get_finance_info.return_value = {}
+        df = quotes_obj.finance(symbol="600036", backend="polars")
+        assert isinstance(df, pl.DataFrame)
+        assert df.shape == (0, 0)
+
+
+class TestBlockInfoHardening:
+    def test_round_cap_rejected(self, quotes_obj, monkeypatch):
+        monkeypatch.setattr(q, "_MAX_BLOCK_ROUNDS", 2)
+        quotes_obj.client.get_block_info_meta.return_value = {
+            "size": 100, "hash_value": "",
+        }
+        # Server keeps returning 1-byte chunks forever
+        quotes_obj.client.get_block_info.return_value = b"x"
+        with pytest.raises(OSError, match="maximum download rounds"):
+            quotes_obj.block_info("block_zs.dat")
+        assert quotes_obj.client.get_block_info.call_count == 2
+        quotes_obj.client.disconnect.assert_called_once()
+
+    def test_incremental_byte_cap_rejected(self, quotes_obj, monkeypatch):
+        monkeypatch.setattr(q, "_MAX_BLOCK_FILE_BYTES", 10)
+        quotes_obj.client.get_block_info_meta.return_value = {
+            "size": 10, "hash_value": "",
+        }
+        # Server returns more bytes than declared across chunks
+        quotes_obj.client.get_block_info.side_effect = [b"a" * 6, b"b" * 5]
+        with pytest.raises(OSError, match="safety cap"):
+            quotes_obj.block_info("block_zs.dat")
+        assert quotes_obj.client.get_block_info.call_count == 2
+        quotes_obj.client.disconnect.assert_called_once()
+
+
+class TestConnectBehavior:
+    def test_reconnect_disconnects_existing_connection(self, quotes_obj):
+        quotes_obj.client.connect.return_value = True
+        assert quotes_obj.connect(ip="1.2.3.4", port=7709) is True
+        quotes_obj.client.disconnect.assert_called_once()
+        quotes_obj.client.connect.assert_called_once_with("1.2.3.4", 7709)
+
+    def test_default_ip_honors_explicit_port(self, disconnected_obj):
+        disconnected_obj.client.connect.return_value = True
+        assert disconnected_obj.connect(ip=None, port=7710) is True
+        disconnected_obj.client.connect.assert_called_once_with(q.HQ_HOSTS[0][1], 7710)
+
+    def test_explicit_ip_uses_default_port_when_none(self, disconnected_obj):
+        disconnected_obj.client.connect.return_value = True
+        assert disconnected_obj.connect(ip="1.2.3.4", port=None) is True
+        disconnected_obj.client.connect.assert_called_once_with("1.2.3.4", 7709)
+
+
+class TestF10Categories:
+    def test_filters_by_category_names(self, quotes_obj):
+        quotes_obj.client.get_company_info_category.return_value = [
+            {"name": "公司概况", "filename": "600036.txt", "start": 0, "length": 10},
+            {"name": "股本结构", "filename": "600036.txt", "start": 10, "length": 10},
+            {"name": "财务分析", "filename": "600036.txt", "start": 20, "length": 10},
+        ]
+        quotes_obj.client.get_company_info_content.side_effect = ["sec1", "sec3"]
+        result = quotes_obj.f10(symbol="600036", categories=["公司概况", "财务分析"])
+        assert len(result["category"]) == 3
+        assert result["content"] == "sec1\nsec3"
+        starts = [c.kwargs["start"] for c in quotes_obj.client.get_company_info_content.call_args_list]
+        assert starts == [0, 20]
+
+    def test_empty_categories_fetches_nothing(self, quotes_obj):
+        cats = [{"name": "公司概况", "filename": "600036.txt", "start": 0, "length": 10}]
+        quotes_obj.client.get_company_info_category.return_value = cats
+        result = quotes_obj.f10(symbol="600036", categories=[])
+        assert result == {"category": cats, "content": ""}
+        quotes_obj.client.get_company_info_content.assert_not_called()
+
+
+class TestIgnoredKwargsWarning:
+    def test_factory_warns_on_unknown_kwargs(self):
+        with patch.object(q, "TdxClient"):
+            with pytest.warns(UserWarning, match=r"Quotes\.factory\(\).*foo"):
+                q.Quotes.factory(market="std", foo=1)
+
+    def test_factory_message_clean_for_unsupported_market(self):
+        with pytest.raises(NotImplementedError, match="Currently only 'std' market is supported.") as exc_info:
+            q.Quotes.factory(market="ext")
+        assert "Phase 2" not in str(exc_info.value)
+
+    def test_bars_warns_on_unknown_kwargs(self, quotes_obj):
+        quotes_obj.client.get_security_bars.return_value = []
+        with pytest.warns(UserWarning, match=r"bars\(\).*adjust, offset"):
+            quotes_obj.bars(symbol="600036", offset=5, adjust="qfq")
+
+    def test_bars_no_warning_without_extra_kwargs(self, quotes_obj):
+        import warnings
+        quotes_obj.client.get_security_bars.return_value = []
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            quotes_obj.bars(symbol="600036")
+        assert caught == []

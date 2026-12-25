@@ -26,6 +26,12 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           args: --release --out dist
+      - name: Lint (Rust & Python)
+        run: |
+          cargo clippy --lib -- -D warnings
+          PYO3_PYTHON=$(which python) LD_LIBRARY_PATH="$(python -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR') or '')"):${LD_LIBRARY_PATH:-}" cargo test --lib
+          pip install --only-binary :all: "ruff==0.15.12"
+          ruff check .
       - name: Run tests
         run: |
           PIPCMD="pip"

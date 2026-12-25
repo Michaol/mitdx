@@ -32,24 +32,26 @@ SECURITY_COEFFICIENT: dict[str, list[float]] = {
     "SZ_INDEX": [0.01, 1.0],
     "SZ_FUND": [0.001, 0.01],
     "SZ_BOND": [0.001, 0.01],
-    # BJ (Beijing Stock Exchange) coefficients are UNVERIFIED against live
-    # data. Values deliberately equal the SZ_A_STOCK default that bj files
-    # previously fell through to, so numeric output is unchanged. (mootdx
-    # itself raises NotImplementedError for non-sh/sz exchanges.)
+    # BJ (Beijing Stock Exchange) coefficients verified against TDX VIPDOC
+    # files (bj920001.day: price in fen, volume in shares; bj899050.day: index
+    # volume already in lots, matching SH_INDEX/SZ_INDEX).
     "BJ_A_STOCK": [0.01, 0.01],
+    "BJ_INDEX": [0.01, 1.0],
 }
 
 
 def _get_market(symbol: str) -> str:
     """Determine market (sh/sz/bj) from symbol code prefix.
 
-    Faithful port of mootdx.utils.get_stock_market (source of truth).
+    Based on mootdx.utils.get_stock_market with extensions for Beijing Stock
+    Exchange (explicit 'bj'/'BJ' prefix and '92xxxx' BSE stock codes).
     Rule order matters: the longer SH prefixes in rule 2 ('110', '113',
     '132', '204') must be tested before the shorter SZ prefixes in rule 3
     ('13', '20', ...) that they overlap with, otherwise SH bonds/repos
-    would misroute to SZ. Unmatched symbols fall back to 'sh' (the mootdx
-    default). Prefix tuples are verbatim from upstream, including the
-    duplicated '18' and the redundant '1318' (already covered by '13').
+    would misroute to SZ; and '92' must precede the single-digit '9' SH rule.
+    Unmatched symbols fall back to 'sh' (the mootdx default). Prefix tuples
+    are verbatim from upstream, including the duplicated '18' and the
+    redundant '1318' (already covered by '13').
     """
     # Legacy mitdx preprocessing: strip a leading '#' extended-market marker
     # before inference (ds routing itself is intentionally out of scope).
@@ -58,13 +60,15 @@ def _get_market(symbol: str) -> str:
     market = "sh"  # mootdx default/fallback
 
     # Rule 1 is case-insensitive here; mootdx only matches sh/sz/SH/SZ and
-    # lets mixed case ('Sh', 'sZ') fall through to the numeric rules.
-    if s.startswith(("sh", "sz")):  # rule 1: explicit prefix wins
+    # lets mixed case ('Sh', 'sZ') or 'bj' fall through to the numeric rules.
+    if s.startswith(("sh", "sz", "bj")):  # rule 1: explicit prefix wins
         market = s[:2]
     elif s.startswith(("50", "51", "60", "68", "90", "110", "113", "132", "204")):  # rule 2
         market = "sh"
     elif s.startswith(("00", "12", "13", "18", "15", "16", "18", "20", "30", "39", "115", "1318")):  # rule 3
         market = "sz"
+    elif s.startswith("92"):  # BSE 920xxx stocks (must precede single-digit '9')
+        market = "bj"
     elif s.startswith(("5", "6", "9", "7")):  # rule 4
         market = "sh"
     elif s.startswith(("4", "8")):  # rule 5
@@ -89,7 +93,8 @@ SH_MAP = {
 }
 
 BJ_MAP = {
-    "43": "BJ_A_STOCK", "83": "BJ_A_STOCK", "87": "BJ_A_STOCK", "92": "BJ_A_STOCK"
+    "43": "BJ_A_STOCK", "83": "BJ_A_STOCK", "87": "BJ_A_STOCK", "92": "BJ_A_STOCK",
+    "89": "BJ_INDEX",
 }
 
 def _get_security_type(filepath: str) -> str:
@@ -150,13 +155,13 @@ class ReaderBase:
         else:
             market = _get_market(symbol)
 
-        # Re-attach the resolved market prefix: strip a leading sh/sz once
+        # Re-attach the resolved market prefix: strip a leading sh/sz/bj once
         # (removeprefix-style, NOT mootdx's replace-all-occurrences quirk),
         # then prepend the lowercase market.
-        if symbol.startswith("sh"):
-            symbol = symbol.removeprefix("sh")
-        elif symbol.startswith("sz"):
-            symbol = symbol.removeprefix("sz")
+        for prefix in ("sh", "sz", "bj"):
+            if symbol.startswith(prefix):
+                symbol = symbol.removeprefix(prefix)
+                break
         symbol = f"{market}{symbol}"
 
         suffixes = [suffix] if isinstance(suffix, str) else suffix

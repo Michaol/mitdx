@@ -30,6 +30,28 @@
 
 ## Changelog
 
+### v1.1.13 (2026-12-25)
+
+通达信实盘连接修复、全面代码审查闭环、仓库瘦身与模块重构：
+
+- **连接修复**：移除被官方主站拒绝的旧版 `SETUP_CMD3` 握手包（此前导致 `客户端与行情主站不匹配,不能使用!` 空载荷）；依据官方客户端 `connect.cfg` 更新 12 个跨地域 `HQ_HOSTS` 与 `GP_HOSTS`。
+- **数据正确性**：
+  - 修复 `Quotes.block_info()` 分块重叠数据损坏（改按分块大小请求并按实际长度推进，MD5 校验一致，补充字节/轮次上限）。
+  - 修复 `Affair._to_df(..., backend='polars')` 列名左移错位及 581 列全宽财报 9 组重复列名 `DuplicateError`。
+  - 修复 `Quotes._market_code()` / `_index_market_code()` 显式 `sh`/`sz` 前缀丢失，补齐沪市 `110`/`113`/`132`/`204` 债券/逆回购前缀；`finance()` 空响应返回 `(0, 0)`。
+  - `Reader` 支持北交所显式 `bj` 前缀、`92xxxx` 股票及 `89xxxx` 北证指数（`BJ_INDEX`）。
+- **安全与并发**：
+  - `Affair` 改用 `zipfile.ZipFile` 安全流式解压（路径穿越拦截 + 声明/实际双上限）防 Zip Bomb；股票代码解码去 `\x00` 容错。
+  - `Calendar` 新增 `_HOLIDAY_LOCK` 双重检查锁、2 MiB 响应上限、GBK `errors='replace'`、临时文件原子写缓存及动态版本号 `User-Agent`。
+  - `Quotes` 抽取 `_rpc_guard()` 统一异常断连，`connect()` 重连前清理旧连接，`f10()` 支持可选 `categories` 过滤，未知 `**kwargs` 发出 `UserWarning`。
+- **Rust 核心与工程瘦身**：
+  - `TdxClient::send_and_recv()` 异常自动清空 `self.stream`；将 `src/network.rs` 拆分为 `src/network/{mod,bars,market,tests}.rs` 并统一 `parse_u16_le`/`parse_u32_le`/`parse_f32_le`；`get_security_quotes([])` 未连接时直接返回空列表。
+  - `src/reader.rs` 移除 `memmap2`（全 crate `unsafe` 归零），改用 `std::fs::read` + `py.detach()` 释放 GIL 离线解析。
+  - 移除未使用依赖 `bytemuck` 与 `memmap2`；`Cargo.toml` 声明 `rust-version = "1.88"`；移除 Git 跟踪的旧版 `v1.0.0` `release/` 构建产物（-8.22 MB）；CI 补充 `cargo clippy`、`cargo test --lib`（含 `LD_LIBRARY_PATH`）与 `ruff`。
+
+<details>
+<summary>历史版本</summary>
+
 ### v1.1.12 (2026-11-14)
 
 SonarCloud 质量门禁闭环（新代码安全评级 + 重复率两项 ERROR 清零）：
@@ -37,9 +59,6 @@ SonarCloud 质量门禁闭环（新代码安全评级 + 重复率两项 ERROR �
 - `network.rs` 协议解析提取共享助手：bars/index_bars 请求构造与价格计算、minute/history-minute 解析循环、分笔记录前缀——消除新代码重复块（门禁 4.6% → 达标），请求包字节级不变。
 - `affair`：文件名验证后追加 `os.path.basename` 归一化，使净化点对污点分析可见（S8707）；`downdir` 为用户自选目录的设计意图流，按 FALSE_POSITIVE 审查关闭。
 - `quotes`：切片比较改 `startswith`（S6659）；`Union` → `|` 类型语法（S6546，`__future__` annotations 保持 Python 3.9 兼容）。
-
-<details>
-<summary>历史版本</summary>
 
 ### v1.1.11 (2026-11-14)
 
@@ -186,7 +205,7 @@ df = reader.minute(symbol='600036', suffix=1)   # 1分钟线
 df = reader.fzline(symbol='600036')              # 5分钟线
 ```
 
-`symbol` 支持纯代码 (`600036`) 或带前缀 (`sh600036`)，自动推断交易所。
+`symbol` 支持纯代码 (`600036`) 或带前缀 (`sh600036`)，自动推断交易所。返回值为 Pandas `DataFrame`（`Quotes` 与 `Affair` 支持 `backend='polars'`）。
 
 ### Quotes — 实时行情
 
@@ -313,8 +332,8 @@ client.disconnect()
 mitdx/
 ├── src/                     # Rust (PyO3)
 │   ├── lib.rs               # 模块入口
-│   ├── reader.rs            # VIPDOC 解析 (mmap)
-│   ├── network.rs           # TDX HQ 协议客户端
+│   ├── reader.rs            # VIPDOC 解析
+│   ├── network/             # TDX HQ 协议客户端 (mod/bars/market/tests)
 │   ├── protocol.rs          # 变长价格编码 / 浮点解码
 │   └── server.rs            # 并发 ping
 ├── python/mitdx/            # Python
@@ -333,7 +352,7 @@ mitdx/
 
 ## 开发
 
-需要 Python ≥ 3.9、Rust ≥ 1.70、Maturin ≥ 1.12。
+需要 Python ≥ 3.9、Rust ≥ 1.88、Maturin ≥ 1.12。
 
 ```bash
 python -m venv .venv && .venv\Scripts\activate
@@ -363,4 +382,4 @@ pytest -m "not network" -v   # 离线测试；联网测试需显式 -m network
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE)

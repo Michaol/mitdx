@@ -7,12 +7,16 @@ No network access and no real user cache: every test stubs
 import datetime
 import logging
 import os
+import threading
 import time
 from unittest.mock import Mock
 
 import pytest
 
+import mitdx
 from mitdx import calendar
+
+_REAL_FETCH_HOLIDAY_DATA = calendar._fetch_holiday_data
 
 # Deterministic reference dates (weekday assumptions pinned by a test below).
 NEW_YEAR = datetime.date(2026, 1, 1)        # Thursday, statutory holiday
@@ -199,3 +203,64 @@ def test_cooldown_throttles_retries(monkeypatch):
     )
     assert calendar.is_holiday(NEW_YEAR) is False
     assert fetch.call_count == 2
+
+
+def test_concurrent_is_holiday_fetches_once(monkeypatch):
+    """Double-checked lock prevents duplicate fetches under concurrent access."""
+    def slow_fetch():
+        time.sleep(0.05)
+        return SYNTHETIC_DATA
+
+    fetch = Mock(side_effect=slow_fetch)
+    monkeypatch.setattr(calendar, "_fetch_holiday_data", fetch)
+
+    n_threads = 8
+    barrier = threading.Barrier(n_threads)
+    results = []
+    errors = []
+
+    def worker():
+        try:
+            barrier.wait(timeout=5)
+            results.append(calendar.is_holiday(NEW_YEAR))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert not errors
+    assert results == [True] * n_threads
+    assert fetch.call_count == 1
+
+
+def test_fetch_holiday_data_size_cap_and_user_agent(monkeypatch):
+    """_fetch_holiday_data caps response bytes and sends mitdx.__version__ UA."""
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):
+            captured["read_limit"] = n
+            return b"x" * (calendar._MAX_HOLIDAY_RESPONSE_BYTES + 1)
+
+    def fake_urlopen(req, timeout=None):
+        captured["user_agent"] = req.get_header("User-agent")
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr(calendar.urllib.request, "urlopen", fake_urlopen)
+
+    with pytest.raises(ValueError, match="exceeded"):
+        _REAL_FETCH_HOLIDAY_DATA()
+
+    assert captured["user_agent"] == f"Mozilla/5.0 mitdx/{mitdx.__version__}"
+    assert captured["read_limit"] == calendar._MAX_HOLIDAY_RESPONSE_BYTES + 1
